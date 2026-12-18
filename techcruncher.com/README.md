@@ -9,15 +9,21 @@ The visual system follows [`../DESIGN_LANGUAGE.md`](../DESIGN_LANGUAGE.md): squa
 ```bash
 cp .env.example .env.local   # point NEXT_PUBLIC_API_BASE_URL at the API
 npm install
-npm run dev                  # http://localhost:5199
+npm run dev                  # http://localhost:5199, local machine only
 ```
 
-The API must be running (`cd ../admin.techcruncher.com && npm run dev`). Its CORS setup already accepts any `localhost` origin outside production.
+The API must be running locally (see [its README](../admin.techcruncher.com/README.md)). Its CORS setup accepts any `localhost` origin outside production.
+
+`npm run dev` is for a developer's laptop. Never run a dev server on a server: production is the standalone build below.
+
+### Production
+
+`.github/workflows/deploy.yml` builds in CI with `output: "standalone"` and ships `release/` (the standalone server, `.next/static`, `public`). The server runs `HOSTNAME=127.0.0.1 PORT=5199 node release/server.js` behind nginx. ISR writes to `release/.next/cache`, so `release/.next` must be writable by the process. `REVALIDATE_SECRET` is read at runtime; keep it outside `release/`, which each deploy replaces.
 
 | Script | What it does |
 | --- | --- |
-| `npm run dev` | Development server on port 5199 |
-| `npm run build` / `npm start` | Production build and server |
+| `npm run dev` | Local development server on port 5199 |
+| `npm run build` | Production build (standalone output) |
 | `npm run lint` | ESLint (Next core-web-vitals + TypeScript rules) |
 | `npm run typecheck` | `tsc --noEmit` |
 
@@ -28,6 +34,7 @@ The API must be running (`cd ../admin.techcruncher.com && npm run dev`). Its COR
 | `NEXT_PUBLIC_API_BASE_URL` | API base including `/api`, e.g. `https://admin.techcruncher.com/api` |
 | `NEXT_PUBLIC_SITE_URL` | Public origin, used for canonical URLs, share links, `sitemap.xml` |
 | `NEXT_PUBLIC_AD_PLACEHOLDER` | `true` shows dashed boxes where no ad is booked |
+| `REVALIDATE_SECRET` | Runtime; must match the API's, enables `POST /api/revalidate` |
 
 ## Structure
 
