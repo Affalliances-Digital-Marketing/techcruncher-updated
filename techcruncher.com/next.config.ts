@@ -1,10 +1,11 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  // Production runs `release/server.js`, a self-contained build assembled in CI.
+  // ISR writes to `.next/cache` beside it, so that directory must be writable.
+  output: "standalone",
   reactStrictMode: true,
   poweredByHeader: false,
-  // The old Vite dev server was reached through these hostnames.
-  allowedDevOrigins: ["techcruncher.com", "www.techcruncher.com"],
   async redirects() {
     return [
       // The design language names the article route /article/:slug; /news/:slug

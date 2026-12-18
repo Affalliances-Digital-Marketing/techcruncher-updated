@@ -1,12 +1,35 @@
-# React + Vite
+# TechCruncher API
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Express 5 + Mongoose API behind `admin.techcruncher.com`. Entry point: `server.js`.
 
-Currently, two official plugins are available:
+## Local development
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+```bash
+cp .env.example .env   # MONGO_URI and JWT_SECRET are required
+npm install
+npm run dev            # nodemon, local machine only
+```
 
-## Expanding the ESLint configuration
+`npm run dev` is for a developer's laptop. Never run it, or any dev server, on
+a server.
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+## Production
+
+Deployed by `.github/workflows/deploy.yml`: CI assembles `release/` (runtime
+code plus `npm ci --omit=dev`), rsyncs it to the server and reloads the process,
+which runs `node server.js` with `NODE_ENV=production`. It listens on
+`HOST` (default `127.0.0.1`) and `PORT` (default `7000`); nginx proxies to it.
+
+Keep the environment outside `release/` — the deploy replaces that directory.
+
+| Variable | Notes |
+| --- | --- |
+| `MONGO_URI`, `JWT_SECRET` | Required; the server exits without them |
+| `NODE_ENV`, `HOST`, `PORT`, `JWT_EXPIRE` | Optional |
+| `ALLOWED_ORIGINS` | Extra CORS origins, comma separated. Localhost origins are only accepted outside production |
+| `SITE_URL`, `FRONTEND_URL`, `SITE_REVALIDATE_URL`, `REVALIDATE_SECRET` | Links in email and on-demand site refresh |
+| `CLOUDINARY_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Media uploads |
+| `MAIL_HOST`, `MAIL_PORT`, `MAIL_USER`, `MAIL_PASS`, `MAIL_FROM` | Optional; without them no email is sent |
+| `ENABLE_AUTO_NEWS`, `CRON_TIME`, `GEMINI_API_KEY`, `GNEWS_API_KEY` | AI auto-news; runs only with `ENABLE_AUTO_NEWS=true` and both keys |
+
+Create the first admin with `node create-admin.js <email> <password> [name]`.

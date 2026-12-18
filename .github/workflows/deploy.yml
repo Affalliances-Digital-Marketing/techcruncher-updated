@@ -1,122 +1,215 @@
-name: Deploy production
+# Production deploy — admin.techcruncher.com (api) and techcruncher.com (web)
+#
+# Everything is built here on the runner. The server only receives a finished
+# `release/` directory over rsync and reloads its process through a
+# fixed-purpose sudo wrapper; it never runs npm, git or a build.
+#
+# A push that only touches one app deploys only that app. A change to this
+# workflow, or a manual run, deploys both.
+
+name: Deploy
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# Queued, not cancelled: killing a run mid-rsync would leave half a release.
 concurrency:
-  group: production-deploy
-  cancel-in-progress: true
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '24'
+  DEPLOY_HOST: 72.60.221.29
+  DEPLOY_USER: deploy-techcruncher
+  API_DIR: admin.techcruncher.com
+  WEB_DIR: techcruncher.com
 
 jobs:
-  deploy:
-    name: Deploy frontend and backend
-    runs-on: ubuntu-latest
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      api: ${{ steps.decide.outputs.api }}
+      web: ${{ steps.decide.outputs.web }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
         with:
-          node-version: 24
+          fetch-depth: 0
 
-      - name: Build frontend
-        working-directory: techcruncher.com
+      - id: decide
         env:
-          NEXT_TELEMETRY_DISABLED: "1"
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            api=true; web=true
+          elif [ -z "$BEFORE" ] || ! git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            # No usable base to diff against (first push, rewritten history).
+            api=true; web=true
+          else
+            changed=$(git diff --name-only "$BEFORE" "$SHA")
+            echo "$changed" | sed 's/^/  /'
+            api=false; web=false
+            grep -q "^${API_DIR}/" <<<"$changed" && api=true
+            grep -q "^${WEB_DIR}/" <<<"$changed" && web=true
+            if grep -q '^\.github/workflows/deploy\.yml$' <<<"$changed"; then
+              api=true; web=true
+            fi
+          fi
+          echo "api=$api" >> "$GITHUB_OUTPUT"
+          echo "web=$web" >> "$GITHUB_OUTPUT"
+          printf '### Deploy plan\n- api: `%s`\n- web: `%s`\n' "$api" "$web" >> "$GITHUB_STEP_SUMMARY"
+
+  api:
+    needs: plan
+    if: needs.plan.outputs.api == 'true'
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: admin.techcruncher.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: admin.techcruncher.com/package-lock.json
+
+      - name: Assemble release
+        # Runtime code and production dependencies only: no .env, README,
+        # dev tooling or legacy files the app never loads.
+        run: |
+          set -euo pipefail
+          rm -rf release
+          mkdir release
+          cp -a app.js server.js create-admin.js package.json package-lock.json \
+            config controllers jobs middlewares models routes services utils release/
+          cd release
+          npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
+      - name: Check the release loads
+        # The API has no lint or tests. `node server.js` must load every module
+        # it uses and get as far as the database, deliberately unreachable here.
+        working-directory: admin.techcruncher.com/release
+        run: |
+          set -euo pipefail
+          set +e
+          out=$(NODE_ENV=production JWT_SECRET=ci-boot-check \
+            MONGO_URI='mongodb://127.0.0.1:1/ci?serverSelectionTimeoutMS=2000' \
+            node server.js 2>&1)
+          set -e
+          echo "$out"
+          grep -q 'Could not connect to MongoDB' <<<"$out"
+
+      - name: Configure SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keygen -y -f ~/.ssh/deploy_key >/dev/null || { echo "DEPLOY_SSH_KEY is not a valid OpenSSH private key." >&2; exit 1; }
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          echo "SSH_OPTS=-i $HOME/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts" >> "$GITHUB_ENV"
+
+      - name: Upload and reload
+        run: |
+          set -euo pipefail
+          rsync -az --delete -e "ssh $SSH_OPTS" release/ "$DEPLOY_USER@$DEPLOY_HOST:/srv/techcruncher-api/release/"
+          ssh $SSH_OPTS "$DEPLOY_USER@$DEPLOY_HOST" "sudo -n /usr/local/bin/deploy-reload-techcruncher-api"
+
+      - name: Wait for readiness
+        # The API only starts listening once MongoDB is connected, so a 200
+        # from /api/health means it booted and reached the database.
+        run: |
+          set -euo pipefail
+          ssh $SSH_OPTS "$DEPLOY_USER@$DEPLOY_HOST" '
+            for i in $(seq 1 20); do
+              curl -fsS --max-time 5 http://127.0.0.1:7000/api/health >/dev/null && { echo "API is ready."; exit 0; }
+              echo "Attempt $i: not ready yet."; sleep 3
+            done
+            echo "API never became ready." >&2; exit 1
+          '
+
+  web:
+    # After the API: the build fetches it through its public URL.
+    needs: [plan, api]
+    if: always() && needs.plan.outputs.web == 'true' && (needs.api.result == 'success' || needs.api.result == 'skipped')
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: techcruncher.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: techcruncher.com/package-lock.json
+
+      - run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
           NEXT_PUBLIC_API_BASE_URL: https://admin.techcruncher.com/api
           NEXT_PUBLIC_SITE_URL: https://techcruncher.com
-        run: |
-          npm ci
-          npm run lint
-          npm run typecheck
-          npm run build
+        run: npm run build
 
-      - name: Prepare SSH
+      - name: Assemble release
+        # `static` and `public` sit outside the standalone trace and must be
+        # placed by hand, or the server renders pages with no CSS or JS.
+        run: |
+          set -euo pipefail
+          rm -rf release
+          mkdir -p release/.next
+          cp -a .next/standalone/. release/
+          cp -a .next/static release/.next/static
+          cp -a public release/public
+          test -f release/server.js
+
+      - name: Configure SSH
         env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          test -n "$DEPLOY_HOST"
-          test -n "$DEPLOY_SSH_KEY"
-          port="${DEPLOY_PORT:-22}"
-          printf '%s\n' "$DEPLOY_SSH_KEY" > "$RUNNER_TEMP/deploy_key"
-          chmod 600 "$RUNNER_TEMP/deploy_key"
           mkdir -p ~/.ssh
-          ssh-keyscan -p "$port" -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts
-          {
-            echo "DEPLOY_PORT=$port"
-            echo "DEPLOY_KEY=$RUNNER_TEMP/deploy_key"
-          } >> "$GITHUB_ENV"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keygen -y -f ~/.ssh/deploy_key >/dev/null || { echo "DEPLOY_SSH_KEY is not a valid OpenSSH private key." >&2; exit 1; }
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          echo "SSH_OPTS=-i $HOME/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts" >> "$GITHUB_ENV"
 
-      - name: Upload application files
-        env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      - name: Upload and reload
         run: |
           set -euo pipefail
-          ssh_cmd="ssh -i $DEPLOY_KEY -p $DEPLOY_PORT"
-          rsync -az --delete \
-            --exclude '.env' \
-            --exclude 'node_modules/' \
-            --exclude 'uploads/' \
-            --exclude 'logs/' \
-            -e "$ssh_cmd" \
-            admin.techcruncher.com/ "$DEPLOY_USER@$DEPLOY_HOST:/var/www/admin.techcruncher.com/"
-          rsync -az --delete \
-            --exclude '.env' \
-            --exclude 'node_modules/' \
-            --exclude '.next/cache/' \
-            -e "$ssh_cmd" \
-            techcruncher.com/ "$DEPLOY_USER@$DEPLOY_HOST:/var/www/techcruncher.com/"
+          rsync -az --delete -e "ssh $SSH_OPTS" release/ "$DEPLOY_USER@$DEPLOY_HOST:/srv/techcruncher-web/release/"
+          ssh $SSH_OPTS "$DEPLOY_USER@$DEPLOY_HOST" "sudo -n /usr/local/bin/deploy-reload-techcruncher-web"
 
-      - name: Install production dependencies and restart services
-        env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      - name: Wait for readiness
         run: |
           set -euo pipefail
-          ssh -i "$DEPLOY_KEY" -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" 'bash -se' <<'REMOTE'
-          set -euo pipefail
-          export NVM_DIR=/root/.nvm
-          source "$NVM_DIR/nvm.sh"
-          nvm install 24.15.0
-          nvm use 24.15.0
-
-          cd /var/www/admin.techcruncher.com
-          npm ci --omit=dev
-          if pm2 describe internal-affalliances >/dev/null 2>&1; then
-            pm2 restart internal-affalliances --update-env
-          elif pm2 describe techcruncher-api >/dev/null 2>&1; then
-            pm2 restart techcruncher-api --update-env
-          else
-            pm2 start server.js --name techcruncher-api --update-env
-          fi
-
-          cd /var/www/techcruncher.com
-          npm ci
-          NEXT_PUBLIC_API_BASE_URL=https://admin.techcruncher.com/api \
-            NEXT_PUBLIC_SITE_URL=https://techcruncher.com \
-            NEXT_TELEMETRY_DISABLED=1 npm run build
-          pm2 delete techcruncher-web >/dev/null 2>&1 || true
-          pm2 start npm --name techcruncher-web --cwd /var/www/techcruncher.com -- start
-          pm2 save
-          if command -v nginx >/dev/null 2>&1; then
-            nginx -t
-            systemctl reload nginx
-          fi
-          REMOTE
-
-      - name: Verify services
-        env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-        run: |
-          set -euo pipefail
-          ssh -i "$DEPLOY_KEY" -p "$DEPLOY_PORT" "$DEPLOY_USER@$DEPLOY_HOST" \
-            'curl --fail --silent --show-error http://127.0.0.1:7000/api/health >/dev/null && curl --fail --silent --show-error http://127.0.0.1:5199 >/dev/null'
+          ssh $SSH_OPTS "$DEPLOY_USER@$DEPLOY_HOST" '
+            for i in $(seq 1 20); do
+              curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:5199/ && { echo "Site is serving."; exit 0; }
+              echo "Attempt $i: not ready yet."; sleep 3
+            done
+            echo "Site never became ready." >&2; exit 1
+          '
